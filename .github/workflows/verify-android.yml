@@ -29,16 +29,16 @@ jobs:
           test -s "$ANDROID_HOME/licenses/android-sdk-license"
           sdkmanager --install "emulator" "$image" </dev/null > "$RUNNER_TEMP/sdk.log"
           echo no | avdmanager create avd --name check --package "$image" --device pixel_5
-          # Run only the emulator with the device's group. Leave host permissions unchanged.
-          run=()
+          accel=on
           if [[ ! -w /dev/kvm ]]; then
-            test -c /dev/kvm
-            run=(sudo -n -u "$(id -un)" -g kvm env "ANDROID_HOME=$ANDROID_HOME" "HOME=$HOME")
+            echo 'Hardware acceleration unavailable. Using software emulation.'
+            export ANDROID_I_WANT_MY_TCG=yes
+            accel=off
           fi
-          "${run[@]}" "$ANDROID_HOME/emulator/emulator" -avd check -no-window -no-audio \
-            -no-snapshot -no-boot-anim -gpu swiftshader_indirect -accel on > "$RUNNER_TEMP/avd.log" 2>&1 &
+          "$ANDROID_HOME/emulator/emulator" -avd check -no-window -no-audio -skin 540x960 \
+            -no-snapshot -no-boot-anim -gpu swiftshader_indirect -accel "$accel" > "$RUNNER_TEMP/avd.log" 2>&1 &
           emulator_pid=$!
-          for i in {1..90}; do
+          for i in {1..160}; do
             kill -0 "$emulator_pid" || { tail -25 "$RUNNER_TEMP/avd.log"; exit 1; }
             if [[ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == 1 ]]; then
               adb shell input keyevent KEYCODE_WAKEUP
