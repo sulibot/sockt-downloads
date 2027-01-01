@@ -28,7 +28,13 @@ jobs:
           image='system-images;android-34;google_apis;x86_64'
           test -s "$ANDROID_HOME/licenses/android-sdk-license"
           sdkmanager --install "emulator" "$image" </dev/null > "$RUNNER_TEMP/sdk.log"
+          export ANDROID_USER_HOME="$RUNNER_TEMP/android"
+          export ANDROID_EMULATOR_HOME="$ANDROID_USER_HOME"
+          export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
           echo no | avdmanager create avd --name check --package "$image" --device pixel_5
+          test -f "$ANDROID_AVD_HOME/check.ini"
+          "$ANDROID_HOME/emulator/emulator" -list-avds
           accel=on
           if [[ ! -w /dev/kvm ]]; then
             echo 'Hardware acceleration unavailable. Using software emulation.'
