@@ -1,0 +1,73 @@
+name: Verify Android preview
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Verify the published APK and signer
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --retry 2 \
+            https://github.com/sulibot/sockt-downloads/releases/download/v0.1.0/Sockt-Android.apk -o Sockt.apk
+          echo 'acbe8b3b8d480f556a36838f1f32caa3489e7e602d61f83dffcb9d0b9e213c3f  Sockt.apk' | sha256sum --check
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs Sockt.apk | tee signature.txt
+          grep -Fx 'Signer #1 certificate SHA-256 digest: c29ea78b3d3a5c7364c08be8c70fc2e7429ca45593bffd5c3bd3b1528bcc34c5' signature.txt
+
+      - name: Start an empty Android 14 emulator
+        run: |
+          set -euo pipefail
+          image='system-images;android-34;google_apis;x86_64'
+          test -s "$ANDROID_HOME/licenses/android-sdk-license"
+          sdkmanager --install "emulator" "$image" </dev/null > "$RUNNER_TEMP/sdk.log"
+          echo no | avdmanager create avd --name check --package "$image" --device pixel_5
+          # Run only the emulator with the device's group. Leave host permissions unchanged.
+          run=()
+          if [[ ! -w /dev/kvm ]]; then
+            test -c /dev/kvm
+            run=(sudo -n -u "$(id -un)" -g kvm env "ANDROID_HOME=$ANDROID_HOME" "HOME=$HOME")
+          fi
+          "${run[@]}" "$ANDROID_HOME/emulator/emulator" -avd check -no-window -no-audio \
+            -no-snapshot -no-boot-anim -gpu swiftshader_indirect -accel on > "$RUNNER_TEMP/avd.log" 2>&1 &
+          emulator_pid=$!
+          for i in {1..90}; do
+            kill -0 "$emulator_pid" || { tail -25 "$RUNNER_TEMP/avd.log"; exit 1; }
+            if [[ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == 1 ]]; then
+              adb shell input keyevent KEYCODE_WAKEUP
+              adb shell wm dismiss-keyguard
+              adb shell getprop ro.build.version.release
+              exit 0
+            fi
+            sleep 3
+          done
+          echo 'Emulator boot timed out'
+          exit 1
+
+      - name: Install and check the planner without signing in
+        run: |
+          set -euo pipefail
+          package=app.sockt.planner
+          adb install Sockt.apk
+          adb shell pm path "$package"
+          adb shell am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n "$package/.PlannerActivity"
+          for i in {1..16}; do
+            adb shell uiautomator dump --compressed /sdcard/screen.xml >/dev/null || true
+            adb exec-out cat /sdcard/screen.xml > screen.xml || true
+            if grep -Fq 'Sign in to Sockt' screen.xml && grep -Fq 'Continue with email' screen.xml; then
+              echo 'Found Sign in to Sockt and Continue with email on the emulator.'
+              exit 0
+            fi
+            sleep 2
+          done
+          adb shell dumpsys activity activities | grep -E 'mResumedActivity|topResumedActivity' || true
+          grep -oE 'Choose a browser for Sockt|Welcome to Chrome|Accept &amp; continue|Use without an account|Sign in to Chrome|Sign in to Sockt|Continue with email|Sign in with a password' screen.xml || true
+          adb logcat -b crash -d -t 24
+          echo 'The signed-out page was not confirmed.'
+          exit 1
+      - name: Stop emulator
+        if: always()
+        run: adb emu kill || true
