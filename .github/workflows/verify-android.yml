@@ -7,7 +7,7 @@ permissions: {}
 jobs:
   android:
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 8
     steps:
       - name: Verify the published APK and signer
         run: |
@@ -35,18 +35,24 @@ jobs:
           echo no | avdmanager create avd --name check --package "$image" --device pixel_5
           test -f "$ANDROID_AVD_HOME/check.ini"
           "$ANDROID_HOME/emulator/emulator" -list-avds
-          accel=on
+          # Run as the runner user. Use the existing device group for this process only.
+          # Neither the emulator nor the test receives root privileges.
+          stat -c "%a %U %G %n" /dev/kvm
+          test -c /dev/kvm
+          run=()
           if [[ ! -w /dev/kvm ]]; then
-            echo 'Hardware acceleration unavailable. Using software emulation.'
-            export ANDROID_I_WANT_MY_TCG=yes
-            accel=off
+            test "$(stat -c %G /dev/kvm)" = kvm
+            run=(sudo -n /usr/bin/setpriv --reuid="$(id -u)" --regid=kvm
+              --groups="$(id -g)" --no-new-privs /usr/bin/env "HOME=$HOME"
+              "ANDROID_HOME=$ANDROID_HOME" "ANDROID_AVD_HOME=$ANDROID_AVD_HOME"
+              "ANDROID_USER_HOME=$ANDROID_USER_HOME" "ANDROID_EMULATOR_HOME=$ANDROID_EMULATOR_HOME")
           fi
-          "$ANDROID_HOME/emulator/emulator" -avd check -no-window -no-audio -skin 540x960 \
-            -no-snapshot -no-boot-anim -gpu swiftshader_indirect -accel "$accel" > "$RUNNER_TEMP/avd.log" 2>&1 &
+          "${run[@]}" "$ANDROID_HOME/emulator/emulator" -avd check -no-window -no-audio \
+            -no-snapshot -no-boot-anim -gpu swiftshader_indirect -accel on > "$RUNNER_TEMP/avd.log" 2>&1 &
           emulator_pid=$!
-          for i in {1..160}; do
+          for i in {1..80}; do
             kill -0 "$emulator_pid" || { tail -25 "$RUNNER_TEMP/avd.log"; exit 1; }
-            if [[ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == 1 ]]; then
+            if [[ "$(timeout 8 adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == 1 ]]; then
               adb shell input keyevent KEYCODE_WAKEUP
               adb shell wm dismiss-keyguard
               adb shell getprop ro.build.version.release
@@ -54,6 +60,7 @@ jobs:
             fi
             sleep 3
           done
+          tail -12 "$RUNNER_TEMP/avd.log"
           echo 'Emulator boot timed out'
           exit 1
 
