@@ -64,19 +64,38 @@ jobs:
           echo 'Emulator boot timed out'
           exit 1
 
-      - name: Install and check the planner without signing in
+      - name: Install and launch the published app
         run: |
           set -euo pipefail
           package=app.sockt.planner
           adb install Sockt.apk
           adb shell pm path "$package"
           adb shell am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n "$package/.PlannerActivity"
-          for i in {1..16}; do
+
+      - name: Confirm the signed-out planner
+        run: |
+          set -euo pipefail
+          for i in {1..12}; do
             adb shell uiautomator dump --compressed /sdcard/screen.xml >/dev/null || true
             adb exec-out cat /sdcard/screen.xml > screen.xml || true
             if grep -Fq 'Sign in to Sockt' screen.xml && grep -Fq 'Continue with email' screen.xml; then
               echo 'Found Sign in to Sockt and Continue with email on the emulator.'
               exit 0
+            fi
+            if grep -Fq 'Welcome to Chrome' screen.xml; then
+              # Use only a guest session. Leave consent and account prompts untouched.
+              python3 - <<'PY'
+          import re, subprocess, xml.etree.ElementTree as ET
+          screen = ET.parse("screen.xml")
+          labels = [(n.get("text", "") or n.get("content-desc", "")) for n in screen.iter("node")]
+          if any(re.search(r"terms|agree|accept|consent", s, re.I) for s in labels):
+              raise SystemExit("Chrome requires an agreement. Stopping at browser handoff.")
+          for n in screen.iter("node"):
+              if n.get("text") == "Use without an account" and n.get("package") == "com.android.chrome":
+                  x1, y1, x2, y2 = map(int, re.findall(r"\d+", n.get("bounds")))
+                  subprocess.run(["adb", "shell", "input", "tap", str((x1+x2)//2), str((y1+y2)//2)], check=True)
+                  break
+          PY
             fi
             sleep 2
           done
