@@ -1,0 +1,146 @@
+name: Verify desktop previews
+on: workflow_dispatch
+permissions: {}
+
+# Test the public downloads in disposable desktops. The expected digests
+# come from the original builds, independently of the release server.
+env:
+  RELEASE: https://github.com/sulibot/sockt-downloads/releases/download/v0.1.0
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        format: [msi, zip]
+    env:
+      FORMAT: ${{ matrix.format }}
+    steps:
+      - name: Check the download, launch Sockt and find the signed-out controls
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $digests = @{
+            msi = '17dd4cc8eef11bc4125611b08eac2491c92f368281486381ae4bab19d899ef50'
+            zip = '87ec15daae6a2f489b5a4a89aef15e458024462b77142f790a9c339b1588149d'
+          }
+          $file = "Sockt-Windows-x64.$env:FORMAT"
+          $package = Join-Path $env:RUNNER_TEMP $file
+          $ProgressPreference = 'SilentlyContinue'
+          Invoke-WebRequest -UseBasicParsing -Uri "$env:RELEASE/$file" -OutFile $package
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $package).Hash
+          if ($hash -ne $digests[$env:FORMAT]) { throw 'Unexpected SHA-256' }
+          Write-Host "$file verified $hash"
+
+          function Invoke-Installer([string] $mode) {
+            $msi = Start-Process msiexec.exe -Wait -PassThru -ArgumentList "$mode `"$package`" /qn /norestart"
+            if ($msi.ExitCode -ne 0) { throw "Windows Installer $mode returned $($msi.ExitCode)" }
+          }
+          if ($env:FORMAT -eq 'msi') {
+            Invoke-Installer '/i'
+            $binary = Join-Path $env:LOCALAPPDATA 'Programs\Sockt\Sockt.exe'
+            Write-Host 'Installed per-user MSI'
+          } else {
+            Expand-Archive -Path $package -DestinationPath $env:RUNNER_TEMP
+            $binary = Join-Path $env:RUNNER_TEMP 'Sockt-win32-x64\Sockt.exe'
+          }
+          if (!(Test-Path $binary)) { throw 'Sockt.exe not found' }
+          Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+          $app = Start-Process $binary -ArgumentList '--force-renderer-accessibility' -PassThru
+          try {
+            $deadline = (Get-Date).AddSeconds(60)
+            while ((Get-Date) -lt $deadline) {
+              Start-Sleep -Seconds 1
+              $app.Refresh()
+              if ($app.HasExited) { throw "Sockt exited with code $($app.ExitCode)" }
+              if ($app.MainWindowHandle -eq [IntPtr]::Zero) { continue }
+              $window = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
+              $ready = $true
+              foreach ($label in @('Sign in to Sockt', 'Continue with email')) {
+                $condition = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty, $label)
+                if (!$window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition)) { $ready = $false }
+              }
+              if ($ready) { break }
+            }
+            if (!$ready) { throw 'Sign-in controls did not appear' }
+            Write-Host 'Windows UI Automation found Sign in to Sockt and Continue with email'
+          } finally {
+            if (!$app.HasExited) {
+              [void]$app.CloseMainWindow()
+              if (!$app.WaitForExit(15000)) { throw 'Sockt did not close' }
+            }
+            if ($env:FORMAT -eq 'msi') {
+              Invoke-Installer '/x'
+              if (Test-Path $binary) { throw 'Sockt.exe remained after removal' }
+              Write-Host 'Removed MSI and verified executable is gone'
+            }
+          }
+
+  linux:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        format: [deb, tar.gz]
+    env:
+      FORMAT: ${{ matrix.format }}
+    steps:
+      - name: Check the download and prepare a virtual desktop
+        shell: bash
+        run: |
+          if [[ "$FORMAT" == deb ]]; then
+            file=Sockt-Linux-amd64.deb
+            hash=d471f35d321f1d2b3e621eeb9c976b30a831812f0333eac17e7c7498786ca194
+          else
+            file=Sockt-Linux-x64.tar.gz
+            hash=a6de101624ebff96b2ee769b16452db28ceb526ce8471ad9babb62e0d5a0704c
+          fi
+          curl --proto '=https' --retry 3 -fsSL "$RELEASE/$file" -o "$file"
+          echo "$hash  $file" | sha256sum --check -
+          sudo apt-get update -qq
+          sudo apt-get install -qy --no-install-recommends xvfb xauth dbus-x11 at-spi2-core python3-pyatspi
+          if [[ "$FORMAT" == deb ]]; then
+            sudo apt-get install -qy ./Sockt-Linux-amd64.deb
+            test -x /usr/bin/sockt
+            test -f /usr/share/applications/sockt.desktop
+            echo 'BINARY=/usr/bin/sockt' >> "$GITHUB_ENV"
+          else
+            tar -xzf "$file"
+            echo 'BINARY=./Sockt-linux-x64/Sockt' >> "$GITHUB_ENV"
+          fi
+      - name: Launch as a regular user and find the signed-out controls
+        shell: bash
+        run: |
+          test "$(id -u)" != 0
+          xvfb-run -a dbus-run-session -- /usr/bin/python3 - <<'PY'
+          import os, subprocess, time, pyatspi
+          app = subprocess.Popen([os.environ["BINARY"], "--force-renderer-accessibility"])
+          try:
+              desktop = pyatspi.Registry.getDesktop(0)
+              expected = {"Sign in to Sockt", "Continue with email"}
+              for _ in range(60):
+                  time.sleep(1)
+                  if app.poll() is not None:
+                      raise RuntimeError(f"Sockt exited with code {app.returncode}")
+                  matches = pyatspi.findAllDescendants(desktop, lambda item: item.name in expected)
+                  if {item.name for item in matches} == expected:
+                      print("AT-SPI found Sign in to Sockt and Continue with email")
+                      break
+              else:
+                  raise RuntimeError("Sign-in controls did not appear")
+          finally:
+              if app.poll() is None:
+                  app.terminate()
+                  app.wait(timeout=15)
+          PY
+      - name: Remove Debian package
+        if: always() && matrix.format == 'deb' && env.BINARY != ''
+        shell: bash
+        run: |
+          sudo apt-get remove -qy sockt
+          test ! -e /opt/Sockt/Sockt
+          test ! -e /usr/share/applications/sockt.desktop
+          echo 'Removed package and verified executable and launcher are gone'
