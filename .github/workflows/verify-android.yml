@@ -12,6 +12,10 @@ jobs:
       - name: Verify the published APK and signer
         run: |
           set -euo pipefail
+          sdkbin=$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort -V | tail -1)
+          test -x "$sdkbin"
+          dirname "$sdkbin" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
           curl --fail --silent --show-error --location --retry 2 \
             https://github.com/sulibot/sockt-downloads/releases/download/v0.1.0/Sockt-Android.apk -o Sockt.apk
           echo 'acbe8b3b8d480f556a36838f1f32caa3489e7e602d61f83dffcb9d0b9e213c3f  Sockt.apk' | sha256sum --check
