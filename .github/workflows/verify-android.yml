@@ -72,36 +72,47 @@ jobs:
           adb shell pm path "$package"
           adb shell am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n "$package/.PlannerActivity"
 
-      - name: Confirm the signed-out planner
+      - name: Check Chrome handoff without accepting first-run terms
         run: |
           set -euo pipefail
           for i in {1..12}; do
-            adb shell uiautomator dump --compressed /sdcard/screen.xml >/dev/null || true
-            adb exec-out cat /sdcard/screen.xml > screen.xml || true
+            adb shell dumpsys activity activities > active.txt
+            if grep -E 'topResumedActivity=.*com.android.chrome/' active.txt; then
+              echo 'Chrome received the browser handoff.'
+              if grep -E 'topResumedActivity=.*FirstRunActivity' active.txt; then
+                echo 'Chrome requires first-run setup. No consent given.'
+              fi
+              exit 0
+            fi
+            sleep 2
+          done
+          exit 1
+
+      - name: Check the signed-out planner with Mozilla’s GeckoView example browser
+        run: |
+          set -euo pipefail
+          # Mozilla's x86_64 example browser is used only in this disposable emulator.
+          curl --fail --silent --show-error --location --retry 2 \
+            https://firefox-ci-tc.services.mozilla.com/api/queue/v1/task/EpKXDosxS-6X78kcu_Pqzw/artifacts/public/build/geckoview_example.apk -o GeckoView.apk
+          echo 'e3e6751a1acf18d55bf0d649abcd3d027df9eb878e69e89c429f254c568e0f5b  GeckoView.apk' | sha256sum --check
+          adb install GeckoView.apk
+          adb shell input keyevent KEYCODE_HOME
+          adb shell cmd role add-role-holder --user 0 android.app.role.BROWSER org.mozilla.geckoview_example
+          adb shell am force-stop app.sockt.planner
+          adb shell am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER \
+            -n app.sockt.planner/.PlannerActivity
+          for i in {1..8}; do
+            sleep 3
+            adb shell uiautomator dump /sdcard/screen.xml >/dev/null || continue
+            adb exec-out cat /sdcard/screen.xml > screen.xml
             if grep -Fq 'Sign in to Sockt' screen.xml && grep -Fq 'Continue with email' screen.xml; then
               echo 'Found Sign in to Sockt and Continue with email on the emulator.'
               exit 0
             fi
-            if grep -Fq 'Welcome to Chrome' screen.xml; then
-              # Use only a guest session. Leave consent and account prompts untouched.
-              python3 - <<'PY'
-          import re, subprocess, xml.etree.ElementTree as ET
-          screen = ET.parse("screen.xml")
-          labels = [(n.get("text", "") or n.get("content-desc", "")) for n in screen.iter("node")]
-          if any(re.search(r"terms|agree|accept|consent", s, re.I) for s in labels):
-              raise SystemExit("Chrome requires an agreement. Stopping at browser handoff.")
-          for n in screen.iter("node"):
-              if n.get("text") == "Use without an account" and n.get("package") == "com.android.chrome":
-                  x1, y1, x2, y2 = map(int, re.findall(r"\d+", n.get("bounds")))
-                  subprocess.run(["adb", "shell", "input", "tap", str((x1+x2)//2), str((y1+y2)//2)], check=True)
-                  break
-          PY
-            fi
-            sleep 2
           done
-          adb shell dumpsys activity activities | grep -E 'mResumedActivity|topResumedActivity' || true
-          grep -oE 'Choose a browser for Sockt|Welcome to Chrome|Accept &amp; continue|Use without an account|Sign in to Chrome|Sign in to Sockt|Continue with email|Sign in with a password' screen.xml || true
-          adb logcat -b crash -d -t 24
+          adb shell dumpsys activity activities | grep -E 'topResumedActivity' || true
+          grep -oE 'Choose a browser for Sockt|GeckoView Example|sockt.app|Sign in to Sockt|Continue with email|Sign in with a password|Secure Connection Failed|Welcome to Chrome' screen.xml || true
+          adb logcat -b crash -d -t 15
           echo 'The signed-out page was not confirmed.'
           exit 1
       - name: Stop emulator
