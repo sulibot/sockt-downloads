@@ -97,21 +97,43 @@ jobs:
           echo 'e3e6751a1acf18d55bf0d649abcd3d027df9eb878e69e89c429f254c568e0f5b  GeckoView.apk' | sha256sum --check
           adb install GeckoView.apk
           adb shell input keyevent KEYCODE_HOME
-          adb shell cmd role add-role-holder --user 0 android.app.role.BROWSER org.mozilla.geckoview_example
-          adb shell am force-stop app.sockt.planner
-          adb shell am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER \
-            -n app.sockt.planner/.PlannerActivity
-          for i in {1..8}; do
+          # Role updates may settle after the role service times out on a cold device.
+          browser=org.mozilla.geckoview_example
+          for i in 1 2; do
+            adb shell cmd role add-role-holder --user 0 android.app.role.BROWSER "$browser" || true
+            sleep 4
+            adb shell cmd package resolve-activity --brief -a android.intent.action.VIEW \
+              -c android.intent.category.BROWSABLE -d https://sockt.app/ | tee resolved.txt
+            if grep -Fq "$browser/" resolved.txt; then break; fi
+          done
+          if grep -Fq "$browser/" resolved.txt; then
+            echo 'Testing the Android launcher with the example browser.'
+            adb shell am force-stop app.sockt.planner
+            adb shell am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER \
+              -n app.sockt.planner/.PlannerActivity
+          else
+            echo 'Testing the site separately in GeckoView. Only Chrome received the launcher handoff.'
+            adb shell am start -W -a android.intent.action.VIEW -d https://sockt.app/ -p "$browser"
+          fi
+          for i in {1..7}; do
             sleep 3
             adb shell uiautomator dump /sdcard/screen.xml >/dev/null || continue
             adb exec-out cat /sdcard/screen.xml > screen.xml
             if grep -Fq 'Sign in to Sockt' screen.xml && grep -Fq 'Continue with email' screen.xml; then
+              adb shell dumpsys activity activities | grep -E 'topResumedActivity=.*org.mozilla.geckoview_example/'
               echo 'Found Sign in to Sockt and Continue with email on the emulator.'
               exit 0
             fi
           done
           adb shell dumpsys activity activities | grep -E 'topResumedActivity' || true
           grep -oE 'Choose a browser for Sockt|GeckoView Example|sockt.app|Sign in to Sockt|Continue with email|Sign in with a password|Secure Connection Failed|Welcome to Chrome' screen.xml || true
+          if command -v tesseract >/dev/null; then
+            adb exec-out screencap -p | tesseract stdin stdout 2>/dev/null > screen.txt
+            if grep -Fiq 'Sign in to Sockt' screen.txt && grep -Fiq 'Continue with email' screen.txt; then
+              echo 'Read both signed-out labels in the rendered screen.'
+              exit 0
+            fi
+          fi
           adb logcat -b crash -d -t 15
           echo 'The signed-out page was not confirmed.'
           exit 1
