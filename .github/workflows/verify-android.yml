@@ -116,7 +116,12 @@ jobs:
             adb shell am start -W -a android.intent.action.VIEW -d https://sockt.app/ -p "$browser"
           fi
           for i in {1..7}; do
-            sleep 3
+            sleep 2
+            if adb shell dumpsys activity activities | grep -E 'topResumedActivity=.*permissioncontroller.*GrantPermissionsActivity'; then
+              # Dismiss requests from the example browser without granting access.
+              adb shell input keyevent KEYCODE_BACK
+              continue
+            fi
             adb shell uiautomator dump /sdcard/screen.xml >/dev/null || continue
             adb exec-out cat /sdcard/screen.xml > screen.xml
             if grep -Fq 'Sign in to Sockt' screen.xml && grep -Fq 'Continue with email' screen.xml; then
